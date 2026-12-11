@@ -52,11 +52,11 @@ Not yet: signing in with an emailed code (accounts without a password), security
 
 ## Plugins (planned)
 
-Plugins will be WebAssembly modules run by [wasmi](https://github.com/wasmi-labs/wasmi), a
-pure-Rust interpreter, so the same plugin file works on every platform termiflux runs on,
-desktop and mobile. They are sandboxed: a plugin can only do what the plugin API offers.
-The API, a plugin SDK and example plugins live in
-[termiflux-plugins](https://github.com/Zexolver/termiflux-plugins).
+termiflux will run [extuxer](https://github.com/Zexolver/extuxer) plugins: WebAssembly plugins
+meant for every Fluxer client (desktop, mobile, terminal, browser extension), so the same
+plugin file works in termiflux and elsewhere. termiflux runs them with
+[wasmi](https://github.com/wasmi-labs/wasmi), a pure-Rust interpreter, on every platform it
+supports. Plugins are sandboxed: a plugin can only do what the extuxer API offers.
 
 ## License
 
