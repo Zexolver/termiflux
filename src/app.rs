@@ -7,8 +7,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
+use crate::chat::{self, Chat};
 use crate::config::{Config, Gifs, Pictures};
 use crate::gateway;
+use crate::model::Store;
+use crate::net;
 use crate::pictures::{Drawn, Support};
 use crate::question::{self, Answer, Question};
 use crate::session::Session;
@@ -63,9 +66,10 @@ pub struct App {
     live: Option<std::sync::mpsc::Receiver<gateway::Event>>,
     /// What the connection is doing, said on the home screen.
     connection: String,
-    /// What READY brought: servers and direct-message channels, as (name, …) for now.
-    servers: Vec<String>,
-    dms: usize,
+    /// The chat screen, once signed in (or in the demo).
+    chat: Option<Chat>,
+    /// What requests made for the chat screen answered.
+    done: Option<std::sync::mpsc::Receiver<net::Done>>,
     pub support: Support,
     screen: Screen,
     /// The sample picture, drawn the way last shown (it costs a moment to make).
@@ -77,10 +81,11 @@ pub struct App {
 
 impl App {
     pub fn new(config: Config, support: Support, setup: bool) -> App {
-        let session = Session::load();
+        let demo = std::env::var_os("TERMIFLUX_DEMO").is_some_and(|v| !v.is_empty());
+        let session = if demo { None } else { Session::load() };
         let screen = if setup || !config.set_up {
             Screen::Setup { step: 0, question: question_for(Setting::Pictures, &config, &support) }
-        } else if session.is_some() {
+        } else if session.is_some() || demo {
             Screen::Home
         } else {
             Screen::SignIn(SignIn::default())
@@ -92,8 +97,12 @@ impl App {
             progress: std::sync::mpsc::channel(),
             live: None,
             connection: String::new(),
-            servers: Vec::new(),
-            dms: 0,
+            chat: demo.then(|| {
+                let mut chat = Chat::new(crate::demo::store(), None);
+                chat.known_picture(crate::demo::PICTURE, crate::pictures::sample());
+                chat
+            }),
+            done: None,
             support,
             screen,
             sample: None,
@@ -111,6 +120,9 @@ impl App {
         let (tell, live) = std::sync::mpsc::channel();
         gateway::start(session.token.clone(), tell);
         self.live = Some(live);
+        let (tell, done) = std::sync::mpsc::channel();
+        self.chat = Some(Chat::new(Store::default(), Some(net::start(session.token.clone(), tell))));
+        self.done = Some(done);
         self.connection = "Connecting…".into();
         self.session = Some(session);
     }
@@ -120,13 +132,14 @@ impl App {
         self.session = None;
         self.name = None;
         self.live = None; // (the gateway thread stops at its next event)
-        self.servers.clear();
+        self.chat = None;
+        self.done = None;
         self.screen = Screen::SignIn(SignIn::default());
     }
 
     /// Where to go from setup or settings: home if signed in, else signing in.
     fn home(&self) -> Screen {
-        if self.session.is_some() { Screen::Home } else { Screen::SignIn(SignIn::default()) }
+        if self.chat.is_some() { Screen::Home } else { Screen::SignIn(SignIn::default()) }
     }
 
     /// Takes in what work done off the screen's thread reports. True if anything changed.
@@ -136,25 +149,57 @@ impl App {
             changed = true;
             match event {
                 gateway::Event::Ready(data) => {
-                    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
-                    self.name = text(&data["user"], "global_name").or_else(|| text(&data["user"], "username"));
-                    self.servers = data["guilds"]
-                        .as_array()
-                        .map(|gs| {
-                            gs.iter()
-                                .filter_map(|g| text(&g["properties"], "name").or_else(|| text(g, "name")))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    self.dms = data["private_channels"].as_array().map_or(0, Vec::len);
+                    if let Some(chat) = &mut self.chat {
+                        // (After a reconnect: what was open stays open, its messages fresh.)
+                        let open = chat.open.clone();
+                        chat.store.ready(&data);
+                        chat.store.loaded.clear();
+                        self.name = Some(chat.store.my_name.clone());
+                        if let Some(open) = open {
+                            chat.open_channel(&open);
+                        }
+                    }
                     self.connection = "Connected".into();
                 }
-                gateway::Event::Dispatch(..) => {}
+                gateway::Event::Dispatch(name, data) => {
+                    if let Some(chat) = &mut self.chat {
+                        chat.store.event(&name, &data);
+                    }
+                }
                 gateway::Event::Lost(why) => self.connection = format!("Connection lost ({why}); trying again…"),
                 gateway::Event::SignedOut => {
                     self.message = Some("Fluxer doesn't accept this session any more: sign in again.".into());
                     self.signed_out();
                 }
+            }
+        }
+        while let Some(done) = self.done.as_ref().and_then(|d| d.try_recv().ok()) {
+            changed = true;
+            let Some(chat) = &mut self.chat else { continue };
+            match done {
+                net::Done::History(channel, Ok(list)) => chat.store.history(&channel, &list),
+                net::Done::History(channel, Err(e)) => {
+                    chat.store.loaded.remove(&channel);
+                    chat.notice = Some(format!("Couldn't load the messages: {e}"));
+                }
+                net::Done::Sent { channel, nonce, error: Some(e) } => {
+                    // The text goes back in the box, to send again.
+                    let text = chat
+                        .store
+                        .messages
+                        .get(&channel)
+                        .and_then(|l| l.iter().find(|m| m.pending && m.nonce.as_deref() == Some(&nonce)))
+                        .map(|m| m.content.clone());
+                    chat.store.failed(&channel, &nonce);
+                    if let Some(text) = text
+                        && chat.composer.is_empty()
+                    {
+                        chat.composer = text;
+                    }
+                    chat.notice = Some(format!("Not sent: {e}"));
+                }
+                net::Done::Sent { .. } => {}
+                net::Done::Picture(url, bytes) => chat.picture(url, bytes),
             }
         }
         while let Ok(progress) = self.progress.1.try_recv() {
@@ -184,6 +229,27 @@ impl App {
             }
         }
         changed
+    }
+
+    pub fn mouse(&mut self, mouse: crossterm::event::MouseEvent) {
+        if let (Screen::Home, Some(chat)) = (&self.screen, &mut self.chat) {
+            chat.mouse(mouse);
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        match (&mut self.screen, &mut self.chat) {
+            (Screen::Home, Some(chat)) => chat.paste(text),
+            (Screen::SignIn(form), _) if form.busy.is_none() => {
+                let field = match (&form.ticket, form.field) {
+                    (Some(_), _) => &mut form.code,
+                    (None, 0) => &mut form.login,
+                    (None, _) => &mut form.password,
+                };
+                field.push_str(text.trim());
+            }
+            _ => {}
+        }
     }
 
     pub fn key(&mut self, key: KeyEvent) {
@@ -267,15 +333,21 @@ impl App {
                     _ => {}
                 }
             }
-            Screen::Home => match key.code {
-                KeyCode::Char('q') => self.quit = true,
-                KeyCode::Char('s') => self.screen = Screen::Settings { row: 0, open: None },
-                KeyCode::Char('o') => {
+            Screen::Home => {
+                let Some(chat) = &mut self.chat else { return };
+                chat.notice = None;
+                // Shift+O in the list: sign out on this device.
+                if key.code == KeyCode::Char('O') && chat.focus == chat::Focus::List {
                     self.signed_out();
                     self.message = Some("Signed out on this device.".into());
+                    return;
                 }
-                _ => {}
-            },
+                match chat.key(key, &self.config.client) {
+                    chat::Wants::Nothing => {}
+                    chat::Wants::Quit => self.quit = true,
+                    chat::Wants::Settings => self.screen = Screen::Settings { row: 0, open: None },
+                }
+            }
             Screen::Settings { row, open } => {
                 if let Some(question) = open {
                     match question.key(key) {
@@ -356,26 +428,15 @@ impl App {
                 question.draw(frame, centered(body, 100), &self.support, &mut self.sample);
             }
             Screen::Home => {
-                let lines = vec![
-                    Line::from(Span::styled(
-                        format!("termiflux {}", env!("CARGO_PKG_VERSION")),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )),
-                    Line::default(),
-                    Line::from(format!("Signed in as {}.", self.name.as_deref().unwrap_or("you"))),
-                    Line::from(Span::styled(self.connection.clone(), Style::default().fg(Color::Gray))),
-                    Line::default(),
-                    Line::from(format!("{} servers, {} direct messages", self.servers.len(), self.dms)),
-                    Line::from(Span::styled(
-                        self.servers.iter().take(12).cloned().collect::<Vec<_>>().join(", "),
-                        Style::default().fg(Color::Gray).add_modifier(Modifier::ITALIC),
-                    )),
-                    Line::default(),
-                    Line::from("Browsing servers, channels and messages comes next."),
-                    Line::default(),
-                    Line::from(Span::styled("s  settings    o  sign out    q  quit", Style::default().fg(Color::Gray))),
-                ];
-                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), centered(main, 80));
+                if let Some(chat) = &mut self.chat {
+                    chat.draw(frame, main, &self.config.client, &self.support);
+                }
+                if self.message.is_none() && self.connection != "Connected" && !self.connection.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(self.connection.clone(), Style::default().fg(Color::Gray))),
+                        status,
+                    );
+                }
             }
             Screen::SignIn(form) => {
                 let area = centered(main, 64);

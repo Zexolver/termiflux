@@ -1,6 +1,6 @@
 [package]
 name = "termiflux"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2024"
 description = "A lightweight terminal client for Fluxer"
 license = "GPL-3.0-or-later"
@@ -28,6 +28,9 @@ serde_json = "1"
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 webpki-roots = "1"
 base64 = "0.22"
+# Message times in your time zone.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+unicode-width = "0.2"
 # Fluxer's bot check (ALTCHA): a proof of work with PBKDF2.
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"

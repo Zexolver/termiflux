@@ -26,6 +26,12 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// `TERMIFLUX_READ_ONLY`: send Fluxer nothing but reads (for looking at an account while
+/// testing, with no chance of posting, reacting or marking anything read).
+pub fn read_only() -> bool {
+    std::env::var_os("TERMIFLUX_READ_ONLY").is_some_and(|v| !v.is_empty())
+}
+
 pub struct Api {
     agent: ureq::Agent,
     pub token: Option<String>,
@@ -58,6 +64,9 @@ impl Api {
 
     /// Sends a request; if the server asks for the bot check, does it and sends it again.
     fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Error> {
+        if method != "GET" && read_only() && !path.starts_with("/auth/") {
+            return Err(Error::Network(format!("not sent: read-only ({method} {path})")));
+        }
         let mut captcha_token: Option<String> = None;
         for _ in 0..3 {
             let (status, answer) = self.once(method, path, body, captcha_token.as_deref())?;
