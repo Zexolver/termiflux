@@ -32,7 +32,6 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: test
-    # macOS runners are often cancelled on GitHub's side; that must not hold back the others.
     if: always() && needs.test.result != 'failure'
     strategy:
       fail-fast: false
@@ -45,8 +44,6 @@ jobs:
           - { target: riscv64gc-unknown-linux-musl, os: ubuntu-latest, zig: true }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
           - { target: aarch64-pc-windows-msvc, os: windows-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: aarch64-apple-darwin, os: macos-latest }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -93,8 +90,9 @@ jobs:
 
   release:
     name: Release
-    # Published (a version with a `-`, as 0.1.0-alpha.1, as a pre-release) even when a macOS
-    # build was cancelled, as long as every other platform's archive is there.
+    # Published (a version with a `-`, as 0.1.0-alpha.1, as a pre-release) as soon as every
+    # Linux and Windows archive is there: macOS runners often wait for hours on GitHub's side,
+    # so their archives are added to the release afterwards (below).
     if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build.result != 'skipped'
     needs: build
     runs-on: ubuntu-latest
@@ -119,3 +117,46 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
           files: dist/*
+
+  macos:
+    name: Build ${{ matrix.target }} (added to the release)
+    needs: test
+    if: always() && needs.test.result != 'failure'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-apple-darwin, aarch64-apple-darwin]
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "${GITHUB_REF_TYPE}" = "tag" ] || version="dev-${GITHUB_SHA::7}"
+          name="termiflux-${version}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp README.md LICENSE "target/${{ matrix.target }}/release/termiflux" "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termiflux-${{ matrix.target }}
+          path: dist/*
+      # Onto the release, once it exists (the Linux and Windows builds publish it).
+      - if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && break; sleep 30; done
+          gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
