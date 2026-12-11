@@ -3,8 +3,9 @@
 A lightweight terminal client for [Fluxer](https://fluxer.app), in pure Rust with
 [ratatui](https://ratatui.rs). It runs on Linux, Windows, macOS and Android (Termux).
 
-> **Early alpha.** This build has the first-run setup and the client settings; signing in,
-> servers, channels and messages come next.
+> **Early alpha.** This build has the first-run setup, the client settings and signing in
+> (with Fluxer's bot check and authenticator-app codes); servers, channels and messages come
+> next.
 
 ## Install
 
@@ -39,6 +40,15 @@ changed any time in **Settings → Client** (`s`), or asked again with `termiflu
 
 Settings are kept in `config.toml` in your system's config folder (`~/.config/termiflux` on
 Linux), or in `$TERMIFLUX_CONFIG_DIR`.
+
+## Signing in
+
+Sign in with your Fluxer email and password; if your account uses an authenticator app,
+termiflux asks for its code. Fluxer's bot check (a short proof of work, no pictures to click)
+is done for you. The session is kept in `session.json` beside the settings, readable only by
+you; `o` on the home screen signs out on this device.
+
+Not yet: signing in with an emailed code (accounts without a password), security keys.
 
 ## Plugins (planned)
 

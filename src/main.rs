@@ -1,10 +1,14 @@
 //! termiflux: a lightweight terminal client for Fluxer.
 
+mod api;
 mod app;
+mod captcha;
 mod config;
 mod pictures;
 mod question;
+mod session;
 mod shortcut;
+mod signin;
 
 use std::time::Duration;
 
@@ -53,8 +57,9 @@ fn run(config: config::Config, setup: bool) -> std::io::Result<()> {
     let mut app = app::App::new(config, support, setup);
     let result = (|| {
         while !app.quit {
+            app.poll();
             terminal.draw(|frame| app.draw(frame))?;
-            if crossterm::event::poll(Duration::from_millis(250))?
+            if crossterm::event::poll(Duration::from_millis(100))?
                 && let crossterm::event::Event::Key(key) = crossterm::event::read()?
                 && key.kind == crossterm::event::KeyEventKind::Press
             {
