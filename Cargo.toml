@@ -1,0 +1,27 @@
+[package]
+name = "termiflux"
+version = "0.1.0-alpha.1"
+edition = "2024"
+description = "A lightweight terminal client for Fluxer"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Zexolver/termiflux"
+readme = "README.md"
+keywords = ["fluxer", "chat", "terminal", "tui", "ratatui"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+# Pictures in the terminal: kitty / sixel / iTerm2 graphics or half-blocks, and finding out
+# which the terminal can show. (Without chafa: pure Rust.)
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+directories = "6"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
