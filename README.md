@@ -14,9 +14,9 @@ Download the archive for your system from the
 For example, on 64-bit ARM Linux (this build also runs in Termux):
 
 ```
-wget https://github.com/Zexolver/termiflux/releases/download/v0.1.0-alpha.3/termiflux-0.1.0-alpha.3-aarch64-unknown-linux-musl.tar.gz
-tar xzf termiflux-0.1.0-alpha.3-aarch64-unknown-linux-musl.tar.gz
-./termiflux-0.1.0-alpha.3-aarch64-unknown-linux-musl/termiflux
+wget https://github.com/Zexolver/termiflux/releases/download/v0.1.0-alpha.4/termiflux-0.1.0-alpha.4-aarch64-unknown-linux-musl.tar.gz
+tar xzf termiflux-0.1.0-alpha.4-aarch64-unknown-linux-musl.tar.gz
+./termiflux-0.1.0-alpha.4-aarch64-unknown-linux-musl/termiflux
 ```
 
 On first run termiflux can also make a shorter command, `tif`.

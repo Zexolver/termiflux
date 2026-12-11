@@ -295,7 +295,7 @@ impl Store {
     }
 
     fn sort_dms(&mut self) {
-        self.dms.sort_by(|a, b| b.last_message.cmp(&a.last_message));
+        self.dms.sort_by_key(|c| std::cmp::Reverse(c.last_message));
     }
 
     pub fn guild(&self, id: &str) -> Option<&Guild> {
