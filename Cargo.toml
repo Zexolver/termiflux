@@ -24,6 +24,9 @@ directories = "6"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde_json = "1"
+# The gateway (live events) is a WebSocket, over the same rustls.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+webpki-roots = "1"
 base64 = "0.22"
 # Fluxer's bot check (ALTCHA): a proof of work with PBKDF2.
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }

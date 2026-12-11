@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use crate::config::{Config, Gifs, Pictures};
+use crate::gateway;
 use crate::pictures::{Drawn, Support};
 use crate::question::{self, Answer, Question};
 use crate::session::Session;
@@ -58,6 +59,13 @@ pub struct App {
     /// Who is signed in, as their name.
     name: Option<String>,
     progress: (std::sync::mpsc::Sender<Progress>, std::sync::mpsc::Receiver<Progress>),
+    /// Fluxer's live events, once connected (see [`gateway`]).
+    live: Option<std::sync::mpsc::Receiver<gateway::Event>>,
+    /// What the connection is doing, said on the home screen.
+    connection: String,
+    /// What READY brought: servers and direct-message channels, as (name, …) for now.
+    servers: Vec<String>,
+    dms: usize,
     pub support: Support,
     screen: Screen,
     /// The sample picture, drawn the way last shown (it costs a moment to make).
@@ -77,17 +85,43 @@ impl App {
         } else {
             Screen::SignIn(SignIn::default())
         };
-        App {
+        let mut app = App {
             config,
-            session,
+            session: None,
             name: None,
             progress: std::sync::mpsc::channel(),
+            live: None,
+            connection: String::new(),
+            servers: Vec::new(),
+            dms: 0,
             support,
             screen,
             sample: None,
             message: None,
             quit: false,
+        };
+        if let Some(session) = session {
+            app.signed_in(session);
         }
+        app
+    }
+
+    /// Takes the session and connects to the gateway with it.
+    fn signed_in(&mut self, session: Session) {
+        let (tell, live) = std::sync::mpsc::channel();
+        gateway::start(session.token.clone(), tell);
+        self.live = Some(live);
+        self.connection = "Connecting…".into();
+        self.session = Some(session);
+    }
+
+    fn signed_out(&mut self) {
+        Session::forget();
+        self.session = None;
+        self.name = None;
+        self.live = None; // (the gateway thread stops at its next event)
+        self.servers.clear();
+        self.screen = Screen::SignIn(SignIn::default());
     }
 
     /// Where to go from setup or settings: home if signed in, else signing in.
@@ -98,6 +132,31 @@ impl App {
     /// Takes in what work done off the screen's thread reports. True if anything changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        while let Some(event) = self.live.as_ref().and_then(|l| l.try_recv().ok()) {
+            changed = true;
+            match event {
+                gateway::Event::Ready(data) => {
+                    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+                    self.name = text(&data["user"], "global_name").or_else(|| text(&data["user"], "username"));
+                    self.servers = data["guilds"]
+                        .as_array()
+                        .map(|gs| {
+                            gs.iter()
+                                .filter_map(|g| text(&g["properties"], "name").or_else(|| text(g, "name")))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.dms = data["private_channels"].as_array().map_or(0, Vec::len);
+                    self.connection = "Connected".into();
+                }
+                gateway::Event::Dispatch(..) => {}
+                gateway::Event::Lost(why) => self.connection = format!("Connection lost ({why}); trying again…"),
+                gateway::Event::SignedOut => {
+                    self.message = Some("Fluxer doesn't accept this session any more: sign in again.".into());
+                    self.signed_out();
+                }
+            }
+        }
         while let Ok(progress) = self.progress.1.try_recv() {
             changed = true;
             let Screen::SignIn(form) = &mut self.screen else { continue };
@@ -118,7 +177,7 @@ impl App {
                     } else {
                         self.message = Some(format!("Signed in as {name}."));
                     }
-                    self.session = Some(session);
+                    self.signed_in(session);
                     self.name = Some(name);
                     self.screen = Screen::Home;
                 }
@@ -212,11 +271,8 @@ impl App {
                 KeyCode::Char('q') => self.quit = true,
                 KeyCode::Char('s') => self.screen = Screen::Settings { row: 0, open: None },
                 KeyCode::Char('o') => {
-                    Session::forget();
-                    self.session = None;
-                    self.name = None;
+                    self.signed_out();
                     self.message = Some("Signed out on this device.".into());
-                    self.screen = Screen::SignIn(SignIn::default());
                 }
                 _ => {}
             },
@@ -307,7 +363,15 @@ impl App {
                     )),
                     Line::default(),
                     Line::from(format!("Signed in as {}.", self.name.as_deref().unwrap_or("you"))),
-                    Line::from("Servers, channels and messages come next."),
+                    Line::from(Span::styled(self.connection.clone(), Style::default().fg(Color::Gray))),
+                    Line::default(),
+                    Line::from(format!("{} servers, {} direct messages", self.servers.len(), self.dms)),
+                    Line::from(Span::styled(
+                        self.servers.iter().take(12).cloned().collect::<Vec<_>>().join(", "),
+                        Style::default().fg(Color::Gray).add_modifier(Modifier::ITALIC),
+                    )),
+                    Line::default(),
+                    Line::from("Browsing servers, channels and messages comes next."),
                     Line::default(),
                     Line::from(Span::styled("s  settings    o  sign out    q  quit", Style::default().fg(Color::Gray))),
                 ];
