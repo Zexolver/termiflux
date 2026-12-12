@@ -10,15 +10,44 @@ use crate::api::Api;
 pub enum Job {
     /// The latest messages of a channel.
     History(String),
-    /// Sends `content` to a channel; `nonce` matches it to its echo from the gateway.
-    Send { channel: String, content: String, nonce: String },
+    /// Sends `content` to a channel (answering message `reply`, if given); `nonce` matches it
+    /// to its echo from the gateway.
+    Send {
+        channel: String,
+        content: String,
+        nonce: String,
+        reply: Option<String>,
+    },
+    Edit {
+        channel: String,
+        message: String,
+        content: String,
+    },
+    Delete {
+        channel: String,
+        message: String,
+    },
+    /// Tells Fluxer you've read `channel` up to `message`.
+    Ack {
+        channel: String,
+        message: String,
+    },
+    /// Someone's profile (bio, pronouns…), for the side panel.
+    Profile(String),
     /// A picture, for drawing it (see `config::Pictures`).
     Picture(String),
 }
 
 pub enum Done {
     History(String, Result<Value, String>),
-    Sent { channel: String, nonce: String, error: Option<String> },
+    Sent {
+        channel: String,
+        nonce: String,
+        error: Option<String>,
+    },
+    /// An edit, delete or ack that failed: why.
+    Failed(String),
+    Profile(String, Result<Value, String>),
     Picture(String, Result<Vec<u8>, String>),
 }
 
@@ -45,10 +74,38 @@ pub fn start(token: String, tell: Sender<Done>) -> Sender<Job> {
                     let answer = api.get(&format!("/channels/{channel}/messages?limit=50")).map_err(|e| e.to_string());
                     Done::History(channel, answer)
                 }
-                Job::Send { channel, content, nonce } => {
-                    let answer = api
-                        .post(&format!("/channels/{channel}/messages"), &json!({ "content": content, "nonce": nonce }));
+                Job::Send { channel, content, nonce, reply } => {
+                    let mut body = json!({ "content": content, "nonce": nonce });
+                    if let Some(reply) = reply {
+                        body["message_reference"] = json!({ "message_id": reply, "channel_id": channel });
+                    }
+                    let answer = api.post(&format!("/channels/{channel}/messages"), &body);
                     Done::Sent { channel, nonce, error: answer.err().map(|e| e.to_string()) }
+                }
+                Job::Edit { channel, message, content } => {
+                    match api.patch(&format!("/channels/{channel}/messages/{message}"), &json!({ "content": content }))
+                    {
+                        Ok(_) => continue,
+                        Err(e) => Done::Failed(format!("Not edited: {e}")),
+                    }
+                }
+                Job::Delete { channel, message } => {
+                    match api.delete(&format!("/channels/{channel}/messages/{message}")) {
+                        Ok(_) => continue,
+                        Err(e) => Done::Failed(format!("Not deleted: {e}")),
+                    }
+                }
+                Job::Ack { channel, message } => {
+                    let body = json!({ "read_states": [{ "channel_id": channel, "message_id": message }] });
+                    match api.post("/read-states/ack", &body) {
+                        Ok(_) => continue,
+                        // (Read-only testing: marking read isn't sent; that's fine.)
+                        Err(_) if crate::api::read_only() => continue,
+                        Err(e) => Done::Failed(format!("Couldn't mark it read: {e}")),
+                    }
+                }
+                Job::Profile(user) => {
+                    Done::Profile(user.clone(), api.get(&format!("/users/{user}/profile")).map_err(|e| e.to_string()))
                 }
                 Job::Picture(url) => {
                     let _ = picture_jobs.send(url);

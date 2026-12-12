@@ -3,9 +3,9 @@
 A lightweight terminal client for [Fluxer](https://fluxer.app), in pure Rust with
 [ratatui](https://ratatui.rs). It runs on Linux, Windows, macOS and Android (Termux).
 
-> **Early alpha.** Direct messages and servers work: reading, live updates, sending.
-> Not yet: editing, deleting, reactions, replies from here, unread markers, member lists,
-> voice.
+> **Alpha.** Direct messages and servers work: reading, live updates, sending, replying,
+> editing, deleting, unread and ping markers, pinned DMs, nicknames, members and profiles.
+> Not yet: reactions, older messages, threads, voice, plugins.
 
 ## Install
 
@@ -14,9 +14,9 @@ Download the archive for your system from the
 For example, on 64-bit ARM Linux (this build also runs in Termux):
 
 ```
-wget https://github.com/Zexolver/termiflux/releases/download/v0.1.0-alpha.4/termiflux-0.1.0-alpha.4-aarch64-unknown-linux-musl.tar.gz
-tar xzf termiflux-0.1.0-alpha.4-aarch64-unknown-linux-musl.tar.gz
-./termiflux-0.1.0-alpha.4-aarch64-unknown-linux-musl/termiflux
+wget https://github.com/Zexolver/termiflux/releases/download/v0.1.0-alpha.5/termiflux-0.1.0-alpha.5-aarch64-unknown-linux-musl.tar.gz
+tar xzf termiflux-0.1.0-alpha.5-aarch64-unknown-linux-musl.tar.gz
+./termiflux-0.1.0-alpha.5-aarch64-unknown-linux-musl/termiflux
 ```
 
 On first run termiflux can also make a shorter command, `tif`.
@@ -52,27 +52,47 @@ Not yet: signing in with an emailed code (accounts without a password), security
 
 ## Using it
 
-The screen has the list of direct messages and servers (in your folders) on the left, the
-open conversation in the middle and the box to write in below it.
+The screen is laid out like Fluxer's own:
+
+- the **server rail** on the far left: direct messages (`DM`), then your servers as coloured
+  tiles with their initials and your folders as 📁 tiles in their colour (Enter opens a
+  folder). A white pill marks unread servers, a red number your pings;
+- the **channel column**: a server's channels by category, or your direct messages with the
+  pinned ones first, people's status dots and your nicknames for friends; unread channels
+  are bold, pings counted in red. At its foot, your name and status, and **⚙ Settings**;
+- the **conversation**, with its header (and its topic), and the box to write in;
+- the **side panel** on the right (F3, `m`, or the header's button): a server's members by
+  role and status, or, in a DM, the person's profile (status, pronouns, bio).
 
 | Keys | |
 |---|---|
-| `↑` `↓` or `j` `k` | move in the list, or scroll the messages |
-| `Enter` or `→` | open a conversation, a server or a folder |
-| `←` | close a server or folder |
 | `Tab` / `Shift+Tab` | next / previous pane |
-| `i` | write in the open conversation |
-| `Enter` (writing) | send; `Alt+Enter` for a new line; `Esc` back to the list |
-| `PgUp` `PgDn` | scroll the messages a page |
-| `s` | settings |
-| `Shift+O` (in the list) | sign out on this device |
+| `↑` `↓` or `j` `k` | move |
+| `Enter` or `→` | open |
+| `←` or `Esc` | back |
+| `i` | write a message |
+| `F2`, `Ctrl+S` or `s` | settings |
+| `F3`, `Ctrl+B` or `m` | the side panel |
+| `?` or `F1` | all the keys |
 | `q` or `Ctrl+C` | quit |
+| **In a conversation** | |
+| `↑` `↓` | pick a message |
+| `r` or `Enter` | reply to it |
+| `e` / `d` | edit / delete it (yours) |
+| `PgUp` `PgDn`, `End` | scroll, back to the newest |
+| **Writing** | |
+| `Enter` / `Alt+Enter` | send / new line |
+| `↑` in an empty box | edit your last message |
+| `Esc` | stop replying or editing, then leave the box |
+| `Shift+O` (rail or channels) | sign out on this device |
 
-The mouse works too: click in the list, scroll the messages with the wheel.
+The mouse works too: click tiles, channels, messages, ⚙ Settings and the side panel's
+button; scroll with the wheel.
 
 Messages show Fluxer's formatting (bold, italic, underline, strikethrough, code, quotes,
-headings, spoilers), mentions and custom emoji by name. Attachments show their name and
-link, and pictures are drawn too if Settings → Client says so.
+headings, spoilers), mentions and custom emoji by name; messages that ping you are
+highlighted. Attachments show their name and link, and pictures are drawn too if Settings →
+Client says so. Opening a conversation marks it read.
 
 Try it without an account: `TERMIFLUX_DEMO=1 termiflux` shows made-up servers and messages.
 

@@ -37,6 +37,14 @@ pub fn store() -> Store {
             { "id": "501", "type": 1, "recipients": [bo], "last_message_id": "8000" },
             { "id": "502", "type": 3, "recipients": [ann, bo, cy], "last_message_id": "7000" },
         ],
+        "relationships": [{ "id": "3", "type": 1, "nickname": "Bobby", "user": bo }],
+        "pinned_dms": ["501"],
+        "presences": [
+            { "user": { "id": "2" }, "status": "online" },
+            { "user": { "id": "3" }, "status": "idle", "custom_status": { "text": "making tea", "emoji_name": "🍵" } },
+            { "user": { "id": "4" }, "status": "dnd" },
+            { "user": { "id": "1" }, "status": "online", "custom_status": { "text": "trying termiflux" } },
+        ],
         "user_settings": { "guild_folders": [
             { "id": 9, "name": "Hobbies", "color": 15277667, "guild_ids": ["200", "300"] },
             { "id": -1, "guild_ids": ["100"] },
@@ -75,6 +83,11 @@ pub fn store() -> Store {
                 msg("111", 60, &bo, "# Welcome to the server\nRead the rules in <#112>, be nice to <@2>."),
                 msg("111", 20, &ann, "```rust\nfn main() {\n    println!(\"hello from a code block\");\n}\n```"),
                 msg("111", 5, &cy, "anyone around? <:wave:12345>"),
+                {
+                    let mut ping = msg("111", 2, &ann, "<@1> you should see this");
+                    ping["mentions"] = json!([{ "id": "1" }]);
+                    ping
+                },
             ],
         ),
     ];
@@ -82,6 +95,33 @@ pub fn store() -> Store {
         let newest_first: Vec<Value> = list.into_iter().rev().collect();
         store.history(channel, &Value::Array(newest_first));
         store.loaded.insert(channel.to_owned());
+    }
+    // Read up to a point: general has two new messages (one pings you), the group DM one.
+    let read = |channel: &str, last: &str, pings: u32| {
+        (channel.to_owned(), crate::model::Read { last: last.parse().unwrap_or(0), mentions: pings })
+    };
+    let general = store.messages["111"].clone();
+    let group = store.messages["502"].clone();
+    let last_of = |list: &Vec<crate::model::Message>| list.last().map_or(String::new(), |m| m.id.clone());
+    let (ann_dm, bo_dm) = (last_of(&store.messages["500"]), last_of(&store.messages["501"]));
+    store.read.extend([
+        read("500", &ann_dm, 0),
+        read("501", &bo_dm, 0),
+        read("502", &group[0].id, 1),
+        read("111", &general[1].id, 1),
+    ]);
+    for list in [&general, &group, &store.messages["500"].clone(), &store.messages["501"].clone()] {
+        let channel = list[0].channel.clone();
+        let last = list.last().and_then(|m| m.id.parse().ok()).unwrap_or(0);
+        if let Some(c) = store
+            .guilds
+            .iter_mut()
+            .flat_map(|g| g.channels.iter_mut())
+            .chain(store.dms.iter_mut())
+            .find(|c| c.id == channel)
+        {
+            c.last_message = last;
+        }
     }
     for channel in ["112", "211", "311"] {
         store.history(channel, &json!([]));

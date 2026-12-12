@@ -25,6 +25,8 @@ pub struct Channel {
     pub parent: Option<String>,
     pub topic: Option<String>,
     pub last_message: u64,
+    /// Who a DM is with (their ids, without you).
+    pub recipients: Vec<String>,
 }
 
 impl Channel {
@@ -41,6 +43,8 @@ pub struct Guild {
     /// In the order shown: categories, each followed by its channels, after the channels
     /// without one.
     pub channels: Vec<Channel>,
+    /// Role names by id (for the member list's groups).
+    pub roles: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +93,42 @@ pub struct Message {
     /// Not yet confirmed by the server (sent from here, still on its way).
     pub pending: bool,
     pub nonce: Option<String>,
+    /// Whether it pings you (you, or everyone).
+    pub mentions_me: bool,
+    /// The author's nickname in the server it was sent in.
+    pub nick: Option<String>,
+}
+
+/// How far you've read a channel.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Read {
+    /// The last message read.
+    pub last: u64,
+    /// Pings since.
+    pub mentions: u32,
+}
+
+/// Someone's presence: `online`, `idle`, `dnd` or `offline`, and their custom status.
+#[derive(Clone, Debug, Default)]
+pub struct Presence {
+    pub status: String,
+    pub custom: Option<String>,
+}
+
+/// One entry of a server's member list: a heading (a role, "Online") or a member.
+#[derive(Clone, Debug)]
+pub enum ListItem {
+    Group { name: String, count: u64 },
+    Member { id: String, name: String, status: String },
+}
+
+/// A server's member list as the gateway sends it (the first hundred).
+#[derive(Clone, Debug, Default)]
+pub struct MemberList {
+    pub channel: String,
+    pub items: Vec<ListItem>,
+    pub online: u64,
+    pub total: u64,
 }
 
 #[derive(Default)]
@@ -106,6 +146,14 @@ pub struct Store {
     pub loaded: std::collections::HashSet<String>,
     /// Who is typing where, until when.
     pub typing: HashMap<String, Vec<(String, std::time::Instant)>>,
+    /// Nicknames you gave friends: user id → nickname.
+    pub nicknames: HashMap<String, String>,
+    /// DMs you pinned, in order.
+    pub pinned_dms: Vec<String>,
+    pub read: HashMap<String, Read>,
+    pub presence: HashMap<String, Presence>,
+    /// Member lists of servers, as asked for.
+    pub members: HashMap<String, MemberList>,
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -124,6 +172,18 @@ fn snowflake(v: &Value, key: &str) -> u64 {
 fn channel(c: &Value, users: &HashMap<String, String>, me: &str) -> Option<Channel> {
     let id = text(c, "id")?;
     let kind = c.get("type").and_then(Value::as_u64).unwrap_or(0);
+    let mut recipients: Vec<String> = c
+        .get("recipients")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter_map(|u| text(u, "id")).filter(|id| id != me).collect())
+        .unwrap_or_default();
+    if recipients.is_empty() {
+        recipients = c
+            .get("recipient_ids")
+            .and_then(Value::as_array)
+            .map(|r| r.iter().filter_map(Value::as_str).filter(|id| *id != me).map(str::to_owned).collect())
+            .unwrap_or_default();
+    }
     let name = match text(c, "name") {
         Some(name) => name,
         // A DM is named after who it is with.
@@ -151,6 +211,7 @@ fn channel(c: &Value, users: &HashMap<String, String>, me: &str) -> Option<Chann
         parent: text(c, "parent_id"),
         topic: text(c, "topic"),
         last_message: snowflake(c, "last_message_id"),
+        recipients,
     })
 }
 
@@ -182,10 +243,21 @@ fn guild(g: &Value, users: &HashMap<String, String>, me: &str) -> Option<Guild> 
         .and_then(Value::as_array)
         .map(|cs| cs.iter().filter_map(|c| channel(c, users, me)).collect())
         .unwrap_or_default();
-    Some(Guild { id, name, channels: order_channels(channels) })
+    let roles = g
+        .get("roles")
+        .or_else(|| props.get("roles"))
+        .and_then(Value::as_array)
+        .map(|rs| rs.iter().filter_map(|r| Some((text(r, "id")?, text(r, "name")?))).collect())
+        .unwrap_or_default();
+    Some(Guild { id, name, channels: order_channels(channels), roles })
 }
 
 pub fn message(m: &Value) -> Option<Message> {
+    message_for(m, "")
+}
+
+/// A message as `me` sees it (whether it pings them).
+pub fn message_for(m: &Value, me: &str) -> Option<Message> {
     let author = m.get("author").cloned().unwrap_or(Value::Null);
     let attachments = m
         .get("attachments")
@@ -227,6 +299,12 @@ pub fn message(m: &Value) -> Option<Message> {
         reply,
         pending: false,
         nonce: text(m, "nonce"),
+        mentions_me: !me.is_empty()
+            && (m.get("mention_everyone").and_then(Value::as_bool) == Some(true)
+                || m.get("mentions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ms| ms.iter().any(|u| text(u, "id").as_deref() == Some(me)))),
+        nick: m.get("member").and_then(|mb| text(mb, "nick")),
     })
 }
 
@@ -236,9 +314,58 @@ impl Store {
         let user = &data["user"];
         self.me = text(user, "id").unwrap_or_default();
         self.my_name = user_name(user);
+        self.users.insert(self.me.clone(), self.my_name.clone());
         for u in data.get("users").and_then(Value::as_array).into_iter().flatten() {
             if let Some(id) = text(u, "id") {
                 self.users.insert(id, user_name(u));
+            }
+        }
+        // People in DMs and friends, by name.
+        let recipients = data
+            .get("private_channels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|c| c.get("recipients").and_then(Value::as_array).into_iter().flatten());
+        let friends =
+            data.get("relationships").and_then(Value::as_array).into_iter().flatten().filter_map(|r| r.get("user"));
+        for u in recipients.chain(friends) {
+            if let Some(id) = text(u, "id") {
+                self.users.insert(id, user_name(u));
+            }
+        }
+        self.nicknames.clear();
+        for r in data.get("relationships").and_then(Value::as_array).into_iter().flatten() {
+            if let (Some(id), Some(nick)) = (text(r, "id"), text(r, "nickname")) {
+                self.nicknames.insert(id, nick);
+            }
+        }
+        self.pinned_dms = data
+            .get("pinned_dms")
+            .and_then(Value::as_array)
+            .map(|ids| ids.iter().filter_map(|i| i.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        self.read.clear();
+        for r in data.get("read_states").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(id) = text(r, "id") {
+                let mentions = r.get("mention_count").and_then(Value::as_u64).unwrap_or(0) as u32;
+                self.read.insert(id, Read { last: snowflake(r, "last_message_id"), mentions });
+            }
+        }
+        self.presence.clear();
+        for p in data.get("presences").and_then(Value::as_array).into_iter().flatten() {
+            self.presence_update(p);
+        }
+        for g in data.get("guilds").and_then(Value::as_array).into_iter().flatten() {
+            for p in g.get("presences").and_then(Value::as_array).into_iter().flatten() {
+                self.presence_update(p);
+            }
+            for m in g.get("members").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(u) = m.get("user")
+                    && let Some(id) = text(u, "id")
+                {
+                    self.users.entry(id).or_insert_with(|| user_name(u));
+                }
             }
         }
         let guilds: Vec<Guild> = data
@@ -294,6 +421,194 @@ impl Store {
         self.sort_dms();
     }
 
+    fn presence_update(&mut self, p: &Value) {
+        let Some(id) = p.get("user").and_then(|u| text(u, "id")).or_else(|| text(p, "user_id")) else { return };
+        let entry = self.presence.entry(id).or_default();
+        if let Some(status) = text(p, "status") {
+            entry.status = status;
+        }
+        if let Some(custom) = p.get("custom_status") {
+            entry.custom = if custom.is_null() {
+                None
+            } else {
+                let emoji = text(custom, "emoji_name").map(|e| format!("{e} ")).unwrap_or_default();
+                text(custom, "text")
+                    .map(|t| format!("{emoji}{t}"))
+                    .or_else(|| (!emoji.is_empty()).then(|| emoji.trim().to_owned()))
+            };
+        }
+    }
+
+    /// A person's name as you see it: the nickname you gave them, else theirs.
+    pub fn name_of(&self, user: &str, fallback: &str) -> String {
+        self.nicknames
+            .get(user)
+            .cloned()
+            .unwrap_or_else(|| self.users.get(user).cloned().unwrap_or_else(|| fallback.to_owned()))
+    }
+
+    /// A DM's name: who it's with, by the names you see (nicknames first); a group's own name.
+    pub fn dm_name(&self, c: &Channel) -> String {
+        if c.kind == kind::GROUP_DM && !c.name.is_empty() && c.name != "(nobody)" && !c.recipients.is_empty() {
+            let named_by_people =
+                c.recipients.iter().filter_map(|r| self.users.get(r)).cloned().collect::<Vec<_>>().join(", ");
+            if c.name != named_by_people {
+                return c.name.clone();
+            }
+        }
+        if c.recipients.is_empty() {
+            return c.name.clone();
+        }
+        c.recipients.iter().map(|r| self.name_of(r, "someone")).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Someone's status (`online`, `idle`, `dnd`, `offline`).
+    pub fn status_of(&self, user: &str) -> &str {
+        self.presence.get(user).map_or("offline", |p| if p.status.is_empty() { "offline" } else { p.status.as_str() })
+    }
+
+    /// Whether `channel` has messages you haven't read.
+    pub fn unread(&self, channel: &Channel) -> bool {
+        channel.is_text() && channel.last_message > self.read.get(&channel.id).map_or(0, |r| r.last)
+    }
+
+    pub fn mentions(&self, channel: &str) -> u32 {
+        self.read.get(channel).map_or(0, |r| r.mentions)
+    }
+
+    /// A server's unread state: whether anything is unread, and its pings.
+    pub fn guild_unread(&self, guild: &str) -> (bool, u32) {
+        self.guild(guild).map_or((false, 0), |g| {
+            (g.channels.iter().any(|c| self.unread(c)), g.channels.iter().map(|c| self.mentions(&c.id)).sum())
+        })
+    }
+
+    /// Marks `channel` read up to its last message; that message's id if anything changed
+    /// (for telling Fluxer).
+    pub fn mark_read(&mut self, channel: &str) -> Option<String> {
+        let (c, _) = self.channel(channel)?;
+        let last = c.last_message.max(
+            self.messages
+                .get(channel)
+                .and_then(|l| l.iter().rev().find(|m| !m.pending))
+                .and_then(|m| m.id.parse().ok())
+                .unwrap_or(0),
+        );
+        let read = self.read.entry(channel.to_owned()).or_default();
+        if last == 0 || (read.last >= last && read.mentions == 0) {
+            return None;
+        }
+        read.last = last;
+        read.mentions = 0;
+        Some(last.to_string())
+    }
+
+    /// A message of yours, the last one in `channel` (for editing it with ↑).
+    pub fn my_last(&self, channel: &str) -> Option<&Message> {
+        self.messages.get(channel)?.iter().rev().find(|m| m.author_id == self.me && !m.pending)
+    }
+
+    fn set_last_message(&mut self, channel: &str, id: u64) {
+        if let Some(dm) = self.dms.iter_mut().find(|c| c.id == channel) {
+            dm.last_message = dm.last_message.max(id);
+            self.sort_dms();
+            return;
+        }
+        for g in &mut self.guilds {
+            if let Some(c) = g.channels.iter_mut().find(|c| c.id == channel) {
+                c.last_message = c.last_message.max(id);
+                return;
+            }
+        }
+    }
+
+    /// A member list update from the gateway (`GUILD_MEMBER_LIST_UPDATE`).
+    fn member_list(&mut self, d: &Value) -> Option<()> {
+        let guild = text(d, "guild_id")?;
+        let roles = self.guild(&guild).map(|g| g.roles.clone()).unwrap_or_default();
+        let item = |v: &Value,
+                    users: &mut HashMap<String, String>,
+                    presence: &mut HashMap<String, Presence>|
+         -> Option<ListItem> {
+            if let Some(g) = v.get("group") {
+                let id = text(g, "id").unwrap_or_default();
+                let name = match id.as_str() {
+                    "online" => "Online".to_owned(),
+                    "offline" => "Offline".to_owned(),
+                    other => roles.get(other).cloned().unwrap_or_else(|| "Members".into()),
+                };
+                return Some(ListItem::Group { name, count: g.get("count").and_then(Value::as_u64).unwrap_or(0) });
+            }
+            let m = v.get("member")?;
+            let user = m.get("user")?;
+            let id = text(user, "id")?;
+            users.entry(id.clone()).or_insert_with(|| user_name(user));
+            let name = text(m, "nick").unwrap_or_else(|| user_name(user));
+            let status = m.get("presence").and_then(|p| text(p, "status")).unwrap_or_else(|| "offline".into());
+            presence.entry(id.clone()).or_default().status = status.clone();
+            Some(ListItem::Member { id, name, status })
+        };
+        let list = self.members.entry(guild).or_default();
+        if let Some(c) = text(d, "channel_id") {
+            list.channel = c;
+        }
+        list.online = d.get("online_count").and_then(Value::as_u64).unwrap_or(list.online);
+        list.total = d.get("member_count").and_then(Value::as_u64).unwrap_or(list.total);
+        let mut items = std::mem::take(&mut list.items);
+        for op in d.get("ops").and_then(Value::as_array).into_iter().flatten() {
+            let index = op.get("index").and_then(Value::as_u64).map(|i| i as usize);
+            let range = op.get("range").and_then(Value::as_array).map(|r| {
+                (
+                    r.first().and_then(Value::as_u64).unwrap_or(0) as usize,
+                    r.get(1).and_then(Value::as_u64).unwrap_or(0) as usize,
+                )
+            });
+            match op.get("op").and_then(Value::as_str) {
+                Some("SYNC") => {
+                    let (from, _) = range.unwrap_or((0, 0));
+                    let new: Vec<ListItem> = op
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .map(|xs| xs.iter().filter_map(|x| item(x, &mut self.users, &mut self.presence)).collect())
+                        .unwrap_or_default();
+                    items.truncate(from.min(items.len()));
+                    items.extend(new);
+                }
+                Some("INVALIDATE") => {
+                    let (from, to) = range.unwrap_or((0, 0));
+                    if from < items.len() {
+                        items.drain(from..(to + 1).min(items.len()));
+                    }
+                }
+                Some("INSERT") => {
+                    if let (Some(i), Some(x)) =
+                        (index, op.get("item").and_then(|x| item(x, &mut self.users, &mut self.presence)))
+                    {
+                        items.insert(i.min(items.len()), x);
+                    }
+                }
+                Some("UPDATE") => {
+                    if let (Some(i), Some(x)) =
+                        (index, op.get("item").and_then(|x| item(x, &mut self.users, &mut self.presence)))
+                        && i < items.len()
+                    {
+                        items[i] = x;
+                    }
+                }
+                Some("DELETE") => {
+                    if let Some(i) = index.filter(|&i| i < items.len()) {
+                        items.remove(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(list) = self.members.get_mut(&text(d, "guild_id")?) {
+            list.items = items;
+        }
+        Some(())
+    }
+
     fn sort_dms(&mut self) {
         self.dms.sort_by_key(|c| std::cmp::Reverse(c.last_message));
     }
@@ -312,8 +627,11 @@ impl Store {
 
     /// The history the server sent (newest first, as it does).
     pub fn history(&mut self, channel: &str, newest_first: &Value) {
-        let mut list: Vec<Message> =
-            newest_first.as_array().map(|ms| ms.iter().rev().filter_map(message).collect()).unwrap_or_default();
+        let me = self.me.clone();
+        let mut list: Vec<Message> = newest_first
+            .as_array()
+            .map(|ms| ms.iter().rev().filter_map(|m| message_for(m, &me)).collect())
+            .unwrap_or_default();
         // Messages that came live while the history was on its way stay.
         if let Some(had) = self.messages.get(channel) {
             for m in had {
@@ -341,6 +659,8 @@ impl Store {
             reply: None,
             pending: true,
             nonce: Some(nonce.to_owned()),
+            mentions_me: false,
+            nick: None,
         };
         self.messages.entry(channel.to_owned()).or_default().push(m);
     }
@@ -356,12 +676,17 @@ impl Store {
     pub fn event(&mut self, name: &str, d: &Value) -> Option<String> {
         match name {
             "MESSAGE_CREATE" => {
-                let m = message(d)?;
+                let m = message_for(d, &self.me)?;
                 let channel = m.channel.clone();
                 self.users.entry(m.author_id.clone()).or_insert_with(|| m.author.clone());
-                if let Some(dm) = self.dms.iter_mut().find(|c| c.id == channel) {
-                    dm.last_message = m.id.parse().unwrap_or(0);
-                    self.sort_dms();
+                self.set_last_message(&channel, m.id.parse().unwrap_or(0));
+                // A ping (every message in a DM is one), unless it's yours.
+                let is_dm = self.dms.iter().any(|c| c.id == channel);
+                if m.author_id == self.me {
+                    let read = self.read.entry(channel.clone()).or_default();
+                    read.last = read.last.max(m.id.parse().unwrap_or(0));
+                } else if m.mentions_me || is_dm {
+                    self.read.entry(channel.clone()).or_default().mentions += 1;
                 }
                 self.typing.entry(channel.clone()).or_default().retain(|(who, _)| who != &m.author_id);
                 let list = self.messages.entry(channel.clone()).or_default();
@@ -394,6 +719,41 @@ impl Store {
                 let (id, channel) = (text(d, "id")?, text(d, "channel_id")?);
                 self.messages.get_mut(&channel)?.retain(|m| m.id != id);
                 Some(channel)
+            }
+            "MESSAGE_ACK" => {
+                let channel = text(d, "channel_id")?;
+                let read = self.read.entry(channel.clone()).or_default();
+                read.last = read.last.max(snowflake(d, "message_id"));
+                read.mentions = d.get("mention_count").and_then(Value::as_u64).unwrap_or(0) as u32;
+                Some(channel)
+            }
+            "PRESENCE_UPDATE" => {
+                self.presence_update(d);
+                None
+            }
+            "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => {
+                let id = text(d, "id")?;
+                if let Some(u) = d.get("user") {
+                    self.users.insert(id.clone(), user_name(u));
+                }
+                match text(d, "nickname") {
+                    Some(nick) => self.nicknames.insert(id, nick),
+                    None => self.nicknames.remove(&id),
+                };
+                None
+            }
+            "RELATIONSHIP_REMOVE" => {
+                self.nicknames.remove(&text(d, "id")?);
+                None
+            }
+            "USER_PINNED_DMS_UPDATE" => {
+                let ids = d.as_array().or_else(|| d.get("pinned_dms").and_then(Value::as_array))?;
+                self.pinned_dms = ids.iter().filter_map(|i| i.as_str().map(str::to_owned)).collect();
+                None
+            }
+            "GUILD_MEMBER_LIST_UPDATE" => {
+                self.member_list(d);
+                None
             }
             "TYPING_START" => {
                 let (channel, user) = (text(d, "channel_id")?, text(d, "user_id")?);
@@ -523,6 +883,63 @@ mod tests {
         assert_eq!(names, ["loose", "Text", "first", "second"]);
         let dms: Vec<_> = store.dms.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(dms, ["Bob", "ann"], "the newest conversation first");
+    }
+
+    #[test]
+    fn nicknames_pins_unread_and_pings() {
+        let mut store = Store::default();
+        let mut data = ready();
+        data["relationships"] =
+            json!([{ "id": "2", "type": 1, "nickname": "Annie", "user": { "id": "2", "username": "ann" } }]);
+        data["pinned_dms"] = json!(["50"]);
+        data["read_states"] = json!([{ "id": "50", "last_message_id": "500", "mention_count": 0 }, { "id": "51", "last_message_id": "100", "mention_count": 2 }]);
+        data["presences"] = json!([{ "user": { "id": "3" }, "status": "dnd", "custom_status": { "text": "busy", "emoji_name": "🔧" } }]);
+        store.ready(&data);
+        let dm = |s: &Store, id: &str| s.dms.iter().find(|c| c.id == id).unwrap().clone();
+        assert_eq!(store.dm_name(&dm(&store, "50")), "Annie", "your nickname for a friend");
+        assert_eq!(store.pinned_dms, ["50"]);
+        assert!(!store.unread(&dm(&store, "50")));
+        assert!(store.unread(&dm(&store, "51")), "its last message is newer than what you read");
+        assert_eq!(store.mentions("51"), 2);
+        assert_eq!(store.status_of("3"), "dnd");
+        assert_eq!(store.presence["3"].custom.as_deref(), Some("🔧 busy"));
+        // A new message in a DM pings; reading it clears that.
+        let m = json!({ "id": "600", "channel_id": "50", "author": { "id": "2", "username": "ann" }, "content": "hi" });
+        store.event("MESSAGE_CREATE", &m);
+        assert!(store.unread(&dm(&store, "50")));
+        assert_eq!(store.mentions("50"), 1);
+        assert_eq!(store.mark_read("50").as_deref(), Some("600"));
+        assert!(!store.unread(&dm(&store, "50")));
+        assert_eq!(store.mark_read("50"), None, "nothing new to tell Fluxer");
+    }
+
+    #[test]
+    fn a_member_list_follows_its_updates() {
+        let mut store = Store::default();
+        store.ready(&ready());
+        let member = |id: &str, name: &str, status: &str| json!({ "member": { "user": { "id": id, "username": name }, "presence": { "status": status } } });
+        store.event("GUILD_MEMBER_LIST_UPDATE", &json!({ "guild_id": "10", "online_count": 2, "member_count": 5, "ops": [
+            { "op": "SYNC", "range": [0, 99], "items": [{ "group": { "id": "online", "count": 2 } }, member("2", "ann", "online"), member("3", "bob", "idle")] }
+        ]}));
+        let names = |s: &Store| {
+            s.members["10"]
+                .items
+                .iter()
+                .map(|i| match i {
+                    ListItem::Group { name, .. } => name.clone(),
+                    ListItem::Member { name, .. } => name.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&store), ["Online", "ann", "bob"]);
+        store.event(
+            "GUILD_MEMBER_LIST_UPDATE",
+            &json!({ "guild_id": "10", "ops": [
+                { "op": "DELETE", "index": 1 }, { "op": "INSERT", "index": 2, "item": member("4", "cy", "online") }
+            ]}),
+        );
+        assert_eq!(names(&store), ["Online", "bob", "cy"]);
+        assert_eq!(store.status_of("4"), "online");
     }
 
     #[test]

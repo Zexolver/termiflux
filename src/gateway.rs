@@ -16,7 +16,6 @@ pub enum Event {
     /// Connected and identified: the event's data (servers, channels, DMs, settings…).
     Ready(Value),
     /// Any other dispatch: its name (`MESSAGE_CREATE`…) and data.
-    #[allow(dead_code)] // (read once channels and messages are shown)
     Dispatch(String, Value),
     /// The connection is down for now (why), and will be tried again.
     Lost(String),
@@ -26,12 +25,14 @@ pub enum Event {
 
 type Socket = tungstenite::WebSocket<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>;
 
-/// Starts the gateway thread for `token`; events go to `tell` until it hangs up.
-pub fn start(token: String, tell: Sender<Event>) {
+/// Starts the gateway thread for `token`; events go to `tell` until it hangs up. Payloads
+/// sent into the returned sender go to the gateway (asking for a member list, …).
+pub fn start(token: String, tell: Sender<Event>) -> Sender<Value> {
+    let (out, outbox) = std::sync::mpsc::channel::<Value>();
     std::thread::spawn(move || {
         let mut wait = Duration::from_secs(1);
         loop {
-            match session(&token, &tell) {
+            match session(&token, &tell, &outbox) {
                 Ok(()) => return, // the screen is gone
                 Err(Stop::SignedOut) => {
                     let _ = tell.send(Event::SignedOut);
@@ -47,6 +48,7 @@ pub fn start(token: String, tell: Sender<Event>) {
             wait = (wait * 2).min(Duration::from_secs(60));
         }
     });
+    out
 }
 
 enum Stop {
@@ -81,14 +83,19 @@ fn connect() -> Result<Socket, String> {
 }
 
 /// One connection, from HELLO until it drops. `Ok` when the screen stopped listening.
-fn session(token: &str, tell: &Sender<Event>) -> Result<(), Stop> {
+fn session(token: &str, tell: &Sender<Event>, outbox: &std::sync::mpsc::Receiver<Value>) -> Result<(), Stop> {
     let mut socket = connect().map_err(Stop::Lost)?;
     let lost = |e: tungstenite::Error| Stop::Lost(e.to_string());
     let mut heartbeat = Duration::from_secs(40);
     let mut last_beat = Instant::now();
     let mut seq: Option<u64> = None;
     let mut acked = true;
+    let mut identified = false;
     loop {
+        // What the screen asked to send (once identified; asked before that, it waits).
+        while identified && let Ok(payload) = outbox.try_recv() {
+            socket.send(Message::text(payload.to_string())).map_err(lost)?;
+        }
         if last_beat.elapsed() >= heartbeat {
             if !acked {
                 return Err(Stop::Lost("the gateway stopped answering".into()));
@@ -151,6 +158,7 @@ fn session(token: &str, tell: &Sender<Event>) -> Result<(), Stop> {
             Some(0) => {
                 let name = payload.get("t").and_then(Value::as_str).unwrap_or("").to_owned();
                 let data = payload.get("d").cloned().unwrap_or(Value::Null);
+                identified |= name == "READY";
                 let event = if name == "READY" { Event::Ready(data) } else { Event::Dispatch(name, data) };
                 if tell.send(event).is_err() {
                     return Ok(());

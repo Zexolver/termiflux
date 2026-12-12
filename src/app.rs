@@ -98,7 +98,7 @@ impl App {
             live: None,
             connection: String::new(),
             chat: demo.then(|| {
-                let mut chat = Chat::new(crate::demo::store(), None);
+                let mut chat = Chat::new(crate::demo::store(), None, None);
                 chat.known_picture(crate::demo::PICTURE, crate::pictures::sample());
                 chat
             }),
@@ -118,10 +118,10 @@ impl App {
     /// Takes the session and connects to the gateway with it.
     fn signed_in(&mut self, session: Session) {
         let (tell, live) = std::sync::mpsc::channel();
-        gateway::start(session.token.clone(), tell);
+        let gateway = gateway::start(session.token.clone(), tell);
         self.live = Some(live);
         let (tell, done) = std::sync::mpsc::channel();
-        self.chat = Some(Chat::new(Store::default(), Some(net::start(session.token.clone(), tell))));
+        self.chat = Some(Chat::new(Store::default(), Some(net::start(session.token.clone(), tell)), Some(gateway)));
         self.done = Some(done);
         self.connection = "Connecting…".into();
         self.session = Some(session);
@@ -164,6 +164,7 @@ impl App {
                 gateway::Event::Dispatch(name, data) => {
                     if let Some(chat) = &mut self.chat {
                         chat.store.event(&name, &data);
+                        chat.after_change();
                     }
                 }
                 gateway::Event::Lost(why) => self.connection = format!("Connection lost ({why}); trying again…"),
@@ -177,7 +178,12 @@ impl App {
             changed = true;
             let Some(chat) = &mut self.chat else { continue };
             match done {
-                net::Done::History(channel, Ok(list)) => chat.store.history(&channel, &list),
+                net::Done::History(channel, Ok(list)) => {
+                    chat.store.history(&channel, &list);
+                    chat.after_change();
+                }
+                net::Done::Failed(why) => chat.notice = Some(why),
+                net::Done::Profile(user, profile) => chat.profile(user, profile),
                 net::Done::History(channel, Err(e)) => {
                     chat.store.loaded.remove(&channel);
                     chat.notice = Some(format!("Couldn't load the messages: {e}"));
@@ -233,7 +239,11 @@ impl App {
 
     pub fn mouse(&mut self, mouse: crossterm::event::MouseEvent) {
         if let (Screen::Home, Some(chat)) = (&self.screen, &mut self.chat) {
-            chat.mouse(mouse);
+            match chat.mouse(mouse) {
+                chat::Wants::Settings => self.screen = Screen::Settings { row: 0, open: None },
+                chat::Wants::Quit => self.quit = true,
+                chat::Wants::Nothing => {}
+            }
         }
     }
 
@@ -337,7 +347,7 @@ impl App {
                 let Some(chat) = &mut self.chat else { return };
                 chat.notice = None;
                 // Shift+O in the list: sign out on this device.
-                if key.code == KeyCode::Char('O') && chat.focus == chat::Focus::List {
+                if key.code == KeyCode::Char('O') && matches!(chat.focus, chat::Focus::Rail | chat::Focus::Channels) {
                     self.signed_out();
                     self.message = Some("Signed out on this device.".into());
                     return;
@@ -410,6 +420,16 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
+        // The chat has the whole screen; what the app has to say goes in its notice.
+        if let (Screen::Home, Some(chat)) = (&self.screen, &mut self.chat) {
+            if let Some(message) = self.message.take() {
+                chat.notice = Some(message);
+            }
+            chat.connection =
+                (self.connection != "Connected" && !self.connection.is_empty()).then(|| self.connection.clone());
+            chat.draw(frame, frame.area(), &self.config.client, &self.support);
+            return;
+        }
         let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(frame.area());
         match &self.screen {
             Screen::Setup { step, question } => {
@@ -427,17 +447,7 @@ impl App {
                 );
                 question.draw(frame, centered(body, 100), &self.support, &mut self.sample);
             }
-            Screen::Home => {
-                if let Some(chat) = &mut self.chat {
-                    chat.draw(frame, main, &self.config.client, &self.support);
-                }
-                if self.message.is_none() && self.connection != "Connected" && !self.connection.is_empty() {
-                    frame.render_widget(
-                        Paragraph::new(Span::styled(self.connection.clone(), Style::default().fg(Color::Gray))),
-                        status,
-                    );
-                }
-            }
+            Screen::Home => {}
             Screen::SignIn(form) => {
                 let area = centered(main, 64);
                 let block = Block::default()

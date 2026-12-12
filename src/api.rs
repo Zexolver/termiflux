@@ -62,6 +62,14 @@ impl Api {
         self.send("POST", path, Some(body))
     }
 
+    pub fn patch(&self, path: &str, body: &Value) -> Result<Value, Error> {
+        self.send("PATCH", path, Some(body))
+    }
+
+    pub fn delete(&self, path: &str) -> Result<Value, Error> {
+        self.send("DELETE", path, None)
+    }
+
     /// Sends a request; if the server asks for the bot check, does it and sends it again.
     fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Error> {
         if method != "GET" && read_only() && !path.starts_with("/auth/") {
@@ -120,6 +128,8 @@ impl Api {
         let url = format!("{API}{path}");
         let answer = match (method, body) {
             ("GET", _) => self.headers(self.agent.get(&url), captcha).call(),
+            ("DELETE", _) => self.headers(self.agent.delete(&url), captcha).call(),
+            ("PATCH", Some(body)) => self.headers(self.agent.patch(&url), captcha).send_json(body),
             (_, Some(body)) => self.headers(self.agent.post(&url), captcha).send_json(body),
             (_, None) => self.headers(self.agent.post(&url), captcha).send_empty(),
         };
