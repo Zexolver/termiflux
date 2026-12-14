@@ -40,7 +40,7 @@ pub fn store() -> Store {
         "relationships": [{ "id": "3", "type": 1, "nickname": "Bobby", "user": bo }],
         "pinned_dms": ["501"],
         "presences": [
-            { "user": { "id": "2" }, "status": "online" },
+            { "user": { "id": "2" }, "status": "online", "mobile": true },
             { "user": { "id": "3" }, "status": "idle", "custom_status": { "text": "making tea", "emoji_name": "🍵" } },
             { "user": { "id": "4" }, "status": "dnd" },
             { "user": { "id": "1" }, "status": "online", "custom_status": { "text": "trying termiflux" } },

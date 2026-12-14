@@ -34,6 +34,12 @@ pub enum Job {
     },
     /// Someone's profile (bio, pronouns…), for the side panel.
     Profile(String),
+    /// Changes your account: PATCH `path` with `body`; `what` says it when done.
+    Update {
+        path: String,
+        body: Value,
+        what: String,
+    },
     /// A picture, for drawing it (see `config::Pictures`).
     Picture(String),
 }
@@ -48,6 +54,8 @@ pub enum Done {
     /// An edit, delete or ack that failed: why.
     Failed(String),
     Profile(String, Result<Value, String>),
+    /// An account change went through: what it was, and Fluxer's answer.
+    Updated(String, Value),
     Picture(String, Result<Vec<u8>, String>),
 }
 
@@ -104,6 +112,10 @@ pub fn start(token: String, tell: Sender<Done>) -> Sender<Job> {
                         Err(e) => Done::Failed(format!("Couldn't mark it read: {e}")),
                     }
                 }
+                Job::Update { path, body, what } => match api.patch(&path, &body) {
+                    Ok(answer) => Done::Updated(what, answer),
+                    Err(e) => Done::Failed(format!("Couldn't change {what}: {e}")),
+                },
                 Job::Profile(user) => {
                     Done::Profile(user.clone(), api.get(&format!("/users/{user}/profile")).map_err(|e| e.to_string()))
                 }

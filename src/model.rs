@@ -113,6 +113,8 @@ pub struct Read {
 pub struct Presence {
     pub status: String,
     pub custom: Option<String>,
+    /// On a phone (all Fluxer says of the platform).
+    pub mobile: bool,
 }
 
 /// One entry of a server's member list: a heading (a role, "Online") or a member.
@@ -154,6 +156,10 @@ pub struct Store {
     pub presence: HashMap<String, Presence>,
     /// Member lists of servers, as asked for.
     pub members: HashMap<String, MemberList>,
+    /// Your account as Fluxer has it (display name, bio, pronouns…).
+    pub me_user: Value,
+    /// Your settings as Fluxer has them (status, custom status…).
+    pub my_settings: Value,
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -315,6 +321,8 @@ impl Store {
         self.me = text(user, "id").unwrap_or_default();
         self.my_name = user_name(user);
         self.users.insert(self.me.clone(), self.my_name.clone());
+        self.me_user = user.clone();
+        self.my_settings = data.get("user_settings").cloned().unwrap_or(Value::Null);
         for u in data.get("users").and_then(Value::as_array).into_iter().flatten() {
             if let Some(id) = text(u, "id") {
                 self.users.insert(id, user_name(u));
@@ -427,6 +435,9 @@ impl Store {
         if let Some(status) = text(p, "status") {
             entry.status = status;
         }
+        if let Some(mobile) = p.get("mobile").and_then(Value::as_bool) {
+            entry.mobile = mobile;
+        }
         if let Some(custom) = p.get("custom_status") {
             entry.custom = if custom.is_null() {
                 None
@@ -460,6 +471,16 @@ impl Store {
             return c.name.clone();
         }
         c.recipients.iter().map(|r| self.name_of(r, "someone")).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Everyone's presence, as plugins see it.
+    pub fn presences_for_plugins(&self) -> Vec<Value> {
+        self.presence
+            .iter()
+            .map(|(id, p)| {
+                crate::plugins::presence(id, if p.status.is_empty() { "offline" } else { &p.status }, p.mobile)
+            })
+            .collect()
     }
 
     /// Someone's status (`online`, `idle`, `dnd`, `offline`).
@@ -545,7 +566,11 @@ impl Store {
             users.entry(id.clone()).or_insert_with(|| user_name(user));
             let name = text(m, "nick").unwrap_or_else(|| user_name(user));
             let status = m.get("presence").and_then(|p| text(p, "status")).unwrap_or_else(|| "offline".into());
-            presence.entry(id.clone()).or_default().status = status.clone();
+            let seen = presence.entry(id.clone()).or_default();
+            seen.status = status.clone();
+            if let Some(mobile) = m.get("presence").and_then(|p| p.get("mobile")).and_then(Value::as_bool) {
+                seen.mobile = mobile;
+            }
             Some(ListItem::Member { id, name, status })
         };
         let list = self.members.entry(guild).or_default();
@@ -729,6 +754,24 @@ impl Store {
             }
             "PRESENCE_UPDATE" => {
                 self.presence_update(d);
+                None
+            }
+            "USER_UPDATE" if text(d, "id").as_deref() == Some(self.me.as_str()) => {
+                if let Some(user) = self.me_user.as_object_mut() {
+                    for (k, v) in d.as_object()? {
+                        user.insert(k.clone(), v.clone());
+                    }
+                }
+                self.my_name = user_name(&self.me_user);
+                self.users.insert(self.me.clone(), self.my_name.clone());
+                None
+            }
+            "USER_SETTINGS_UPDATE" => {
+                if let Some(settings) = self.my_settings.as_object_mut() {
+                    for (k, v) in d.as_object()? {
+                        settings.insert(k.clone(), v.clone());
+                    }
+                }
                 None
             }
             "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => {

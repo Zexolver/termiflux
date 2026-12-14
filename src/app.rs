@@ -7,26 +7,20 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
+use serde_json::json;
+
 use crate::chat::{self, Chat};
-use crate::config::{Config, Gifs, Pictures};
+use crate::config::{Config, Pictures};
 use crate::gateway;
 use crate::model::Store;
 use crate::net;
 use crate::pictures::{Drawn, Support};
+use crate::plugins::Plugins;
 use crate::question::{self, Answer, Question};
 use crate::session::Session;
+use crate::settings::{CLIENT_SETTINGS, Outcome, Setting, Settings};
 use crate::shortcut;
 use crate::signin::{self, Progress};
-
-/// One of the client's settings (Settings → Client), each asked as a [`Question`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Setting {
-    Pictures,
-    Gifs,
-    Shortcut,
-}
-
-const CLIENT_SETTINGS: [Setting; 3] = [Setting::Pictures, Setting::Gifs, Setting::Shortcut];
 
 enum Screen {
     /// First run: the client's questions, one after another.
@@ -36,10 +30,7 @@ enum Screen {
     },
     SignIn(SignIn),
     Home,
-    Settings {
-        row: usize,
-        open: Option<Question>,
-    },
+    Settings(Box<Settings>),
 }
 
 /// The sign-in form.
@@ -71,6 +62,7 @@ pub struct App {
     /// What requests made for the chat screen answered.
     done: Option<std::sync::mpsc::Receiver<net::Done>>,
     pub support: Support,
+    pub plugins: Plugins,
     screen: Screen,
     /// The sample picture, drawn the way last shown (it costs a moment to make).
     sample: Option<(usize, Drawn)>,
@@ -104,6 +96,7 @@ impl App {
             }),
             done: None,
             support,
+            plugins: Plugins::load(crate::config::dir().as_deref()),
             screen,
             sample: None,
             message: None,
@@ -111,6 +104,11 @@ impl App {
         };
         if let Some(session) = session {
             app.signed_in(session);
+        }
+        // (The demo is ready at once.)
+        if let Some(chat) = &app.chat {
+            let ready = json!({ "me": chat.store.me, "presences": chat.store.presences_for_plugins() });
+            app.plugins.event("ready", &ready);
         }
         app
     }
@@ -150,6 +148,7 @@ impl App {
             match event {
                 gateway::Event::Ready(data) => {
                     if let Some(chat) = &mut self.chat {
+                        // (Plugins hear of it after the store has it; below.)
                         // (After a reconnect: what was open stays open, its messages fresh.)
                         let open = chat.open.clone();
                         chat.store.ready(&data);
@@ -158,6 +157,8 @@ impl App {
                         if let Some(open) = open {
                             chat.open_channel(&open);
                         }
+                        let ready = json!({ "me": chat.store.me, "presences": chat.store.presences_for_plugins() });
+                        self.plugins.event("ready", &ready);
                     }
                     self.connection = "Connected".into();
                 }
@@ -165,6 +166,7 @@ impl App {
                     if let Some(chat) = &mut self.chat {
                         chat.store.event(&name, &data);
                         chat.after_change();
+                        self.tell_plugins(&name, &data);
                     }
                 }
                 gateway::Event::Lost(why) => self.connection = format!("Connection lost ({why}); trying again…"),
@@ -183,6 +185,24 @@ impl App {
                     chat.after_change();
                 }
                 net::Done::Failed(why) => chat.notice = Some(why),
+                net::Done::Updated(what, answer) => {
+                    // Fluxer answers with the account or settings as they are now.
+                    let target = if answer.get("status").is_some() || answer.get("custom_status").is_some() {
+                        &mut chat.store.my_settings
+                    } else {
+                        &mut chat.store.me_user
+                    };
+                    if let (Some(into), Some(from)) = (target.as_object_mut(), answer.as_object()) {
+                        for (k, v) in from {
+                            into.insert(k.clone(), v.clone());
+                        }
+                    }
+                    let note = format!("Changed {what}.");
+                    match &mut self.screen {
+                        Screen::Settings(settings) => settings.note = Some(note),
+                        _ => chat.notice = Some(note),
+                    }
+                }
                 net::Done::Profile(user, profile) => chat.profile(user, profile),
                 net::Done::History(channel, Err(e)) => {
                     chat.store.loaded.remove(&channel);
@@ -237,10 +257,52 @@ impl App {
         changed
     }
 
+    /// Passes a gateway event on to the plugins that want it (as the extuxer API says), and
+    /// rings the bell on a ping, if asked to.
+    fn tell_plugins(&mut self, name: &str, data: &serde_json::Value) {
+        let Some(chat) = &self.chat else { return };
+        match name {
+            "PRESENCE_UPDATE" => {
+                let Some(user) = data["user"]["id"].as_str() else { return };
+                let mobile = chat.store.presence.get(user).is_some_and(|p| p.mobile);
+                let presence = crate::plugins::presence(user, chat.store.status_of(user), mobile);
+                self.plugins.event("presence_update", &presence);
+            }
+            "MESSAGE_CREATE" => {
+                let message = json!({
+                    "id": data["id"], "channel_id": data["channel_id"],
+                    "author_id": data["author"]["id"], "content": data["content"],
+                });
+                self.plugins.event("message_create", &json!({ "message": message }));
+                let mine = data["author"]["id"].as_str() == Some(chat.store.me.as_str());
+                let open = data["channel_id"].as_str() == chat.open.as_deref();
+                let pings =
+                    chat.store.channel(data["channel_id"].as_str().unwrap_or("")).is_some_and(|(_, g)| g.is_none())
+                        || crate::model::message_for(data, &chat.store.me).is_some_and(|m| m.mentions_me);
+                if self.config.client.bell && pings && !mine && !open {
+                    use std::io::Write as _;
+                    let _ = std::io::stdout().write_all(b"\x07");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+            _ => {}
+        }
+        // Messages plugins asked to send (they had the permission).
+        for (channel, content) in std::mem::take(&mut self.plugins.outbox) {
+            if let Some(jobs) = &chat.jobs {
+                let nonce = format!("{}", chrono::Utc::now().timestamp_millis());
+                let _ = jobs.send(net::Job::Send { channel, content, nonce, reply: None });
+            }
+        }
+        if self.plugins.log.len() > 500 {
+            self.plugins.log.drain(..250);
+        }
+    }
+
     pub fn mouse(&mut self, mouse: crossterm::event::MouseEvent) {
         if let (Screen::Home, Some(chat)) = (&self.screen, &mut self.chat) {
             match chat.mouse(mouse) {
-                chat::Wants::Settings => self.screen = Screen::Settings { row: 0, open: None },
+                chat::Wants::Settings => self.screen = Screen::Settings(Box::new(Settings::new())),
                 chat::Wants::Quit => self.quit = true,
                 chat::Wants::Nothing => {}
             }
@@ -304,7 +366,7 @@ impl App {
             Screen::SignIn(form) => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 if ctrl && key.code == KeyCode::Char('s') {
-                    self.screen = Screen::Settings { row: 0, open: None };
+                    self.screen = Screen::Settings(Box::new(Settings::new()));
                     return;
                 }
                 if form.busy.is_some() {
@@ -355,31 +417,27 @@ impl App {
                 match chat.key(key, &self.config.client) {
                     chat::Wants::Nothing => {}
                     chat::Wants::Quit => self.quit = true,
-                    chat::Wants::Settings => self.screen = Screen::Settings { row: 0, open: None },
+                    chat::Wants::Settings => self.screen = Screen::Settings(Box::new(Settings::new())),
                 }
             }
-            Screen::Settings { row, open } => {
-                if let Some(question) = open {
-                    match question.key(key) {
-                        Answer::Open => {}
-                        Answer::Cancelled => *open = None,
-                        Answer::Chosen(i) => {
-                            let setting = CLIENT_SETTINGS[*row];
-                            *open = None;
-                            self.apply(setting, i);
-                            self.save();
+            Screen::Settings(settings) => {
+                let store = self.chat.as_ref().map(|c| &c.store);
+                match settings.key(key, &mut self.config, &self.support, &mut self.plugins, store) {
+                    Outcome::Stay => {}
+                    Outcome::Close => self.screen = self.home(),
+                    Outcome::Client(setting, i) => {
+                        self.apply(setting, i);
+                        self.save();
+                        if let (Screen::Settings(settings), Some(message)) = (&mut self.screen, self.message.take()) {
+                            settings.note = Some(message);
                         }
                     }
-                    return;
-                }
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => self.screen = self.home(),
-                    KeyCode::Up | KeyCode::Char('k') => *row = row.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => *row = (*row + 1).min(CLIENT_SETTINGS.len() - 1),
-                    KeyCode::Enter | KeyCode::Char(' ') => {
-                        *open = Some(question_for(CLIENT_SETTINGS[*row], &self.config, &self.support));
-                    }
-                    _ => {}
+                    Outcome::Update { path, body, what } => match self.chat.as_ref().and_then(|c| c.jobs.as_ref()) {
+                        Some(jobs) => {
+                            let _ = jobs.send(net::Job::Update { path, body, what });
+                        }
+                        None => settings.note = Some("The demo has no Fluxer account to change.".into()),
+                    },
                 }
             }
         }
@@ -427,7 +485,12 @@ impl App {
             }
             chat.connection =
                 (self.connection != "Connected" && !self.connection.is_empty()).then(|| self.connection.clone());
-            chat.draw(frame, frame.area(), &self.config.client, &self.support);
+            chat.draw(frame, frame.area(), &self.config.client, &self.support, &mut self.plugins);
+            return;
+        }
+        if let Screen::Settings(settings) = &self.screen {
+            let store = self.chat.as_ref().map(|c| &c.store);
+            settings.draw(frame, &self.config, &self.support, &self.plugins, store, &mut self.sample);
             return;
         }
         let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(frame.area());
@@ -495,71 +558,7 @@ impl App {
                 };
                 frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
             }
-            Screen::Settings { row, open } => {
-                let [side, body] = Layout::horizontal([Constraint::Length(18), Constraint::Min(20)]).areas(main);
-                let sections =
-                    Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(" Settings ");
-                frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        "▸ Client",
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                    )))
-                    .block(sections),
-                    side,
-                );
-                if let Some(question) = open {
-                    question.draw(frame, body, &self.support, &mut self.sample);
-                } else {
-                    let client = &self.config.client;
-                    let value = |s: Setting| match s {
-                        Setting::Pictures => match client.pictures {
-                            Pictures::Off => "off (links)".to_owned(),
-                            Pictures::Ascii => "ASCII art".to_owned(),
-                            Pictures::Halfblocks => "half-blocks".to_owned(),
-                            Pictures::Graphics => match self.support.graphics_name() {
-                                Some(name) => format!("terminal graphics ({name})"),
-                                None => "terminal graphics (none here: half-blocks)".to_owned(),
-                            },
-                        },
-                        Setting::Gifs => match client.gifs {
-                            Gifs::Off => "off (links)",
-                            Gifs::Still => "still",
-                            Gifs::Animated => "animated",
-                        }
-                        .to_owned(),
-                        Setting::Shortcut => match &client.shortcut {
-                            Some(path) => format!("made ({})", path.display()),
-                            None => "not made".to_owned(),
-                        },
-                    };
-                    let name = |s: Setting| match s {
-                        Setting::Pictures => "Pictures",
-                        Setting::Gifs => "GIFs",
-                        Setting::Shortcut => "`tif` shortcut",
-                    };
-                    let mut lines = vec![Line::default()];
-                    for (i, &s) in CLIENT_SETTINGS.iter().enumerate() {
-                        let chosen = i == *row;
-                        let style = if chosen {
-                            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default()
-                        };
-                        lines.push(Line::from(vec![
-                            Span::styled(format!("{} {:<16}", if chosen { "▸" } else { " " }, name(s)), style),
-                            Span::raw(value(s)),
-                        ]));
-                    }
-                    lines.push(Line::default());
-                    lines.push(Line::from(Span::styled(
-                        "Enter to change, Esc to go back",
-                        Style::default().fg(Color::DarkGray),
-                    )));
-                    let block =
-                        Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(" Client ");
-                    frame.render_widget(Paragraph::new(lines).block(block), body);
-                }
-            }
+            Screen::Settings(_) => {}
         }
         if let Some(message) = &self.message {
             frame.render_widget(
@@ -571,7 +570,7 @@ impl App {
     }
 }
 
-fn question_for(setting: Setting, config: &Config, support: &Support) -> Question {
+pub fn question_for(setting: Setting, config: &Config, support: &Support) -> Question {
     match setting {
         Setting::Pictures => question::pictures(config.client.pictures, support),
         Setting::Gifs => question::gifs(config.client.gifs),

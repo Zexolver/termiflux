@@ -11,8 +11,10 @@ mod markdown;
 mod model;
 mod net;
 mod pictures;
+mod plugins;
 mod question;
 mod session;
+mod settings;
 mod shortcut;
 mod signin;
 

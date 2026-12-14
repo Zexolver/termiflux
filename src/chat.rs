@@ -21,6 +21,7 @@ use crate::markdown;
 use crate::model::{ListItem, Message, Store, kind};
 use crate::net::Job;
 use crate::pictures::{self, Drawn, Support};
+use crate::plugins::{Mark, Plugins};
 
 /// Fluxer's dark colours.
 mod theme {
@@ -730,7 +731,7 @@ impl Chat {
 
     // ---- Drawing ----
 
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, client: &Client, support: &Support) {
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, client: &Client, support: &Support, plugins: &mut Plugins) {
         let channels_width = (area.width / 5).clamp(20, 30);
         let panel_width = if self.panel && area.width >= 90 { (area.width / 5).clamp(22, 32) } else { 0 };
         let [rail, channels, chat, panel] = Layout::horizontal([
@@ -741,10 +742,10 @@ impl Chat {
         ])
         .areas(area);
         self.draw_rail(frame, rail);
-        self.draw_channels(frame, channels);
-        self.draw_chat(frame, chat, client, support);
+        self.draw_channels(frame, channels, plugins);
+        self.draw_chat(frame, chat, client, support, plugins);
         if panel.width > 0 {
-            self.draw_panel(frame, panel);
+            self.draw_panel(frame, panel, plugins);
         }
         if self.help {
             draw_help(frame, area);
@@ -844,7 +845,7 @@ impl Chat {
         }
     }
 
-    fn draw_channels(&mut self, frame: &mut Frame, area: Rect) {
+    fn draw_channels(&mut self, frame: &mut Frame, area: Rect, plugins: &mut Plugins) {
         frame.render_widget(Block::default().style(Style::default().bg(SIDE)), area);
         let [head, list, user] =
             Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(3)]).areas(area);
@@ -885,13 +886,13 @@ impl Chat {
             .enumerate()
             .skip(top)
             .take(height)
-            .map(|(i, row)| self.channel_line(row, i == self.channel_selected && focused, width))
+            .map(|(i, row)| self.channel_line(row, i == self.channel_selected && focused, width, plugins))
             .collect();
         frame.render_widget(Paragraph::new(lines).style(Style::default().bg(SIDE)), list);
         self.draw_user_panel(frame, user);
     }
 
-    fn channel_line(&self, row: &Row, selected: bool, width: usize) -> Line<'static> {
+    fn channel_line(&self, row: &Row, selected: bool, width: usize, plugins: &mut Plugins) -> Line<'static> {
         let (mut left, mut style, badge) = match row {
             Row::Heading(id) => {
                 let text = match id.as_str() {
@@ -930,7 +931,12 @@ impl Chat {
                     } else {
                         "◆"
                     };
-                    format!(" {status} {}", self.store.dm_name(c))
+                    // (What plugins put after a person's name, in a DM with one.)
+                    let marks = match c.recipients.as_slice() {
+                        [one] => marks_text(&plugins.marks(one, "dm_list")),
+                        _ => String::new(),
+                    };
+                    format!(" {status} {}{marks}", self.store.dm_name(c))
                 };
                 (left, base, (pings > 0).then(|| pings.to_string()))
             }
@@ -1013,7 +1019,7 @@ impl Chat {
         self.areas.settings = button;
     }
 
-    fn draw_chat(&mut self, frame: &mut Frame, area: Rect, client: &Client, support: &Support) {
+    fn draw_chat(&mut self, frame: &mut Frame, area: Rect, client: &Client, support: &Support, plugins: &mut Plugins) {
         frame.render_widget(Block::default().style(Style::default().bg(CHAT)), area);
         let banner = u16::from(self.writing != Writing::New);
         let composer_lines = (self.composer.split('\n').count() as u16).clamp(1, 6);
@@ -1027,8 +1033,10 @@ impl Chat {
         self.draw_header(frame, head);
         let inner = Rect { x: messages.x + 2, width: messages.width.saturating_sub(3), ..messages };
         self.areas.messages = inner;
-        self.draw_messages(frame, inner, client, support);
-        if let Some(open) = &self.open {
+        self.draw_messages(frame, inner, client, support, plugins);
+        if let Some(open) = &self.open
+            && client.typing
+        {
             let typing_now = self.store.typing_in(open);
             let text = match typing_now.len() {
                 0 => String::new(),
@@ -1089,7 +1097,14 @@ impl Chat {
         }
     }
 
-    fn draw_messages(&mut self, frame: &mut Frame, inner: Rect, client: &Client, support: &Support) {
+    fn draw_messages(
+        &mut self,
+        frame: &mut Frame,
+        inner: Rect,
+        client: &Client,
+        support: &Support,
+        plugins: &mut Plugins,
+    ) {
         self.areas.message_rows.clear();
         let Some(open) = self.open.clone() else {
             let lines = vec![
@@ -1113,7 +1128,7 @@ impl Chat {
             return;
         };
         let width = inner.width.saturating_sub(1) as usize;
-        let items = self.layout(&open, width, client);
+        let items = self.layout(&open, width, client, plugins);
         for item in &items {
             if let Item::Picture { url, .. } = item
                 && !self.pictures.contains_key(url)
@@ -1215,7 +1230,7 @@ impl Chat {
     }
 
     /// The open channel's messages as lines (and pictures) at `width`.
-    fn layout(&self, channel: &str, width: usize, client: &Client) -> Vec<Item> {
+    fn layout(&self, channel: &str, width: usize, client: &Client, plugins: &mut Plugins) -> Vec<Item> {
         let mut items = Vec::new();
         let Some(list) = self.store.messages.get(channel) else {
             items.push(Item::Line(Line::from(Span::styled("Loading messages…", Style::default().fg(MUTED))), None));
@@ -1299,12 +1314,14 @@ impl Chat {
                     author.clone(),
                     Style::default().fg(name_color(&m.author_id)).add_modifier(Modifier::BOLD),
                 )];
+                header.extend(mark_spans(&plugins.marks(&m.author_id, "message")));
                 if let Some(t) = time {
                     let today = t.date_naive() == chrono::Local::now().date_naive();
+                    let clock = if client.clock_24h { "%H:%M" } else { "%-I:%M %p" };
                     let when = if today {
-                        format!("Today at {}", t.format("%H:%M"))
+                        format!("Today at {}", t.format(clock))
                     } else {
-                        t.format("%d/%m/%Y %H:%M").to_string()
+                        t.format(&format!("%d/%m/%Y {clock}")).to_string()
                     };
                     header.push(Span::styled(format!("  {when}"), Style::default().fg(FAINT)));
                 }
@@ -1444,7 +1461,7 @@ impl Chat {
         }
     }
 
-    fn draw_panel(&mut self, frame: &mut Frame, area: Rect) {
+    fn draw_panel(&mut self, frame: &mut Frame, area: Rect, plugins: &mut Plugins) {
         frame.render_widget(Block::default().style(Style::default().bg(SIDE)), area);
         let inner = Rect {
             x: area.x + 2,
@@ -1491,6 +1508,7 @@ impl Chat {
                                         ),
                                         Span::styled(fit(&shown, width.saturating_sub(2)), style),
                                     ];
+                                    spans.extend(mark_spans(&plugins.marks(id, "member_list")));
                                     if let Some(custom) = self.store.presence.get(id).and_then(|p| p.custom.clone()) {
                                         lines.push(Line::from(std::mem::take(&mut spans)));
                                         lines.push(Line::from(Span::styled(
@@ -1526,6 +1544,9 @@ impl Chat {
                                 ),
                                 Span::styled(name.clone(), Style::default().fg(name_color(id))),
                             ]));
+                            if let Some(last) = lines.last_mut() {
+                                last.spans.extend(mark_spans(&plugins.marks(id, "member_list")));
+                            }
                         }
                     }
                     _ => lines.push(Line::from(Span::styled("Loading members…", Style::default().fg(MUTED)))),
@@ -1535,10 +1556,10 @@ impl Chat {
                 let user = &c.recipients[0];
                 let status = self.store.status_of(user).to_owned();
                 let name = self.store.name_of(user, "someone");
-                lines.push(Line::from(Span::styled(
-                    fit(&name, width),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                )));
+                let mut title =
+                    vec![Span::styled(fit(&name, width), Style::default().fg(TEXT).add_modifier(Modifier::BOLD))];
+                title.extend(mark_spans(&plugins.marks(user, "profile")));
+                lines.push(Line::from(title));
                 let profile = self.profiles.get(user).and_then(|p| p.clone());
                 let handle = profile.as_ref().and_then(|p| p["user"]["username"].as_str()).map(str::to_owned);
                 if let Some(handle) = handle {
@@ -1705,6 +1726,21 @@ impl Item {
             Item::Picture { message, .. } => Some(message),
         }
     }
+}
+
+/// What plugins put after a name, as spans (in their colours, else faint).
+fn mark_spans(marks: &[Mark]) -> Vec<Span<'static>> {
+    marks
+        .iter()
+        .map(|m| {
+            let color = m.color.map_or(FAINT, |(r, g, b)| Color::Rgb(r, g, b));
+            Span::styled(format!(" {}", m.text), Style::default().fg(color))
+        })
+        .collect()
+}
+
+fn marks_text(marks: &[Mark]) -> String {
+    marks.iter().map(|m| format!(" {}", m.text)).collect()
 }
 
 /// A server's initials, as its tile shows them.

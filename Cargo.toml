@@ -1,6 +1,6 @@
 [package]
 name = "termiflux"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 edition = "2024"
 description = "A lightweight terminal client for Fluxer"
 license = "GPL-3.0-or-later"
@@ -31,6 +31,8 @@ base64 = "0.22"
 # Message times in your time zone.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 unicode-width = "0.2"
+# Plugins: extuxer's host (wasmi, pure Rust), pinned to a commit of its repository.
+extuxer-host = { git = "https://github.com/Zexolver/extuxer", rev = "24fd2a8362c32d1b18d535c3ce73128d57c9f81a" }
 # Fluxer's bot check (ALTCHA): a proof of work with PBKDF2.
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"

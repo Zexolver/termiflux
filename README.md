@@ -4,8 +4,8 @@ A lightweight terminal client for [Fluxer](https://fluxer.app), in pure Rust wit
 [ratatui](https://ratatui.rs). It runs on Linux, Windows, macOS and Android (Termux).
 
 > **Alpha.** Direct messages and servers work: reading, live updates, sending, replying,
-> editing, deleting, unread and ping markers, pinned DMs, nicknames, members and profiles.
-> Not yet: reactions, older messages, threads, voice, plugins.
+> editing, deleting, unread and ping markers, pinned DMs, nicknames, members and profiles,
+> Fluxer settings and extuxer plugins. Not yet: reactions, older messages, threads, voice.
 
 ## Install
 
@@ -14,9 +14,9 @@ Download the archive for your system from the
 For example, on 64-bit ARM Linux (this build also runs in Termux):
 
 ```
-wget https://github.com/Zexolver/termiflux/releases/download/v0.1.0-alpha.5/termiflux-0.1.0-alpha.5-aarch64-unknown-linux-musl.tar.gz
-tar xzf termiflux-0.1.0-alpha.5-aarch64-unknown-linux-musl.tar.gz
-./termiflux-0.1.0-alpha.5-aarch64-unknown-linux-musl/termiflux
+wget https://github.com/Zexolver/termiflux/releases/download/v0.1.0-alpha.6/termiflux-0.1.0-alpha.6-aarch64-unknown-linux-musl.tar.gz
+tar xzf termiflux-0.1.0-alpha.6-aarch64-unknown-linux-musl.tar.gz
+./termiflux-0.1.0-alpha.6-aarch64-unknown-linux-musl/termiflux
 ```
 
 On first run termiflux can also make a shorter command, `tif`.
@@ -96,13 +96,31 @@ Client says so. Opening a conversation marks it read.
 
 Try it without an account: `TERMIFLUX_DEMO=1 termiflux` shows made-up servers and messages.
 
-## Plugins (planned)
+## Settings
 
-termiflux will run [extuxer](https://github.com/Zexolver/extuxer) plugins: WebAssembly plugins
-meant for every Fluxer client (desktop, mobile, terminal, browser extension), so the same
-plugin file works in termiflux and elsewhere. termiflux runs them with
-[wasmi](https://github.com/wasmi-labs/wasmi), a pure-Rust interpreter, on every platform it
-supports. Plugins are sandboxed: a plugin can only do what the extuxer API offers.
+F2, Ctrl+S, `s` or the ⚙ button. Three sections:
+
+- **Client**: how termiflux itself works (the first-run questions: pictures, GIFs, the `tif`
+  shortcut).
+- **Fluxer**: your account, sent to Fluxer (status, custom status, display name, pronouns,
+  about me), and how conversations look here (24-hour clock, who's typing, a bell on pings).
+- **Extuxer**: plugins.
+
+## Plugins
+
+termiflux runs [extuxer](https://github.com/Zexolver/extuxer) plugins: WebAssembly plugins
+meant for every Fluxer client, so the same plugin file works in termiflux and elsewhere. In
+Settings → Extuxer:
+
+- **Get plugins** lists the ones in [extuxer-plugins](https://github.com/Zexolver/extuxer-plugins)
+  (like Platform Indicators: 📱 or 🖥 next to people's names) and installs one with Enter;
+- **Add a plugin** takes a `.wasm` file's path or link;
+- Enter turns a plugin on or off (asking first if it wants permissions), → shows its own
+  settings, `x` removes it.
+
+Plugins are kept in the `plugins` folder beside the settings. They run sandboxed in
+[wasmi](https://github.com/wasmi-labs/wasmi), with a limit on how long each call may run, so
+a broken plugin is stopped rather than freezing termiflux.
 
 ## License
 

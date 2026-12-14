@@ -33,13 +33,31 @@ pub enum Gifs {
 }
 
 /// The settings about this client itself (Settings → Client).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Client {
     pub pictures: Pictures,
     pub gifs: Gifs,
     /// Where the `tif` shortcut was made, if it was.
     pub shortcut: Option<PathBuf>,
+    /// Times as 14:05 rather than 2:05 PM.
+    #[serde(default = "yes")]
+    pub clock_24h: bool,
+    /// Show who is typing.
+    #[serde(default = "yes")]
+    pub typing: bool,
+    /// Ring the terminal's bell on a ping (in a conversation not open).
+    pub bell: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Client {
+    fn default() -> Client {
+        Client { pictures: Pictures::Off, gifs: Gifs::Off, shortcut: None, clock_24h: true, typing: true, bell: false }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +106,7 @@ mod tests {
     fn settings_read_back_as_saved_and_missing_ones_take_defaults() {
         let config = Config {
             set_up: true,
-            client: Client { pictures: Pictures::Halfblocks, gifs: Gifs::Still, shortcut: None },
+            client: Client { pictures: Pictures::Halfblocks, gifs: Gifs::Still, ..Client::default() },
         };
         let text = toml::to_string_pretty(&config).unwrap();
         assert!(text.contains("pictures = \"halfblocks\""), "{text}");
